@@ -1,9 +1,11 @@
 import { resolve } from "node:path";
-import { lookupEquipment, manual, prepareInventory, roomInventory } from "./maintenance-catalog.mjs";
+import { lookupEquipment, manual, prepareInventory, roomInventory, roomReferencePhotos } from "./maintenance-catalog.mjs";
 import { personalDeviceReply } from "./repair-scope.mjs";
+import { listConversations, prepareConversations } from "./conversations.mjs";
+import { chatImagesByMessage, prepareChatImages } from "./chat-images.mjs";
 import {
-  activeCase, addAssessmentEntry, caseQuestion, getCase, judgeEvidence, managerQueue, newCase,
-  prepareAssessments, roomCases, saveCase,
+  activeCase, addAssessmentEntry, caseQuestion, getCase, hasTenantLiability, judgeEvidence, judgeFault,
+  managerQueue, migrateAssessments, newCase, prepareAssessments, roomCases, saveCase,
 } from "./responsibility.mjs";
 import {
   assetSkills, availableTechnician, describesDanger, getWorkOrder, inspectRepair, openRepairDatabase, recordRepair, repairTransaction,
@@ -65,6 +67,9 @@ export function openOperations(filename = process.env.REPAIR_DB_PATH ||
   if (!hasMessageEngine()) repairTransaction(db, () => {
     if (!hasMessageEngine()) db.exec("ALTER TABLE room_messages ADD COLUMN engine TEXT CHECK (engine IN ('local','pi'))");
   });
+  prepareConversations(db);
+  prepareChatImages(db);
+  migrateAssessments(db);
   return db;
 }
 
@@ -72,7 +77,7 @@ export function hasRoom(db, roomId) {
   return typeof roomId === "string" && !!db.prepare("SELECT 1 FROM rooms WHERE id = ?").get(roomId);
 }
 
-export function startSelfCheck(db, { roomId, asset, impact, description }) {
+export function startSelfCheck(db, { roomId, asset, impact, description, conversationId = 0 }) {
   const scopeReply = impact !== "hazard" && personalDeviceReply(description);
   if (scopeReply) return { action: "scope_guidance", basis: scopeReply };
   const step = Object.hasOwn(selfCheckSteps, asset) ? selfCheckSteps[asset] : null;
@@ -82,21 +87,26 @@ export function startSelfCheck(db, { roomId, asset, impact, description }) {
       describesDanger(description) || /外溢|倒灌/.test(description)) {
     return { action: "not_applicable", basis: "按实际影响继续预判报修。" };
   }
-  db.prepare(`
-    INSERT OR IGNORE INTO investigations(room_id, asset, state, description) VALUES (?, ?, 'checking', ?)
-  `).run(roomId, asset, description);
-  const check = db.prepare(`
-    SELECT id, state FROM investigations WHERE room_id = ? AND asset = ? AND state = 'checking'
-  `).get(roomId, asset);
-  return { action: "checking", checkId: check.id, step };
+  return repairTransaction(db, () => {
+    db.prepare(`
+      INSERT OR IGNORE INTO investigations(room_id, asset, state, description, conversation_id) VALUES (?, ?, 'checking', ?, ?)
+    `).run(roomId, asset, description, conversationId);
+    const check = db.prepare(`
+      SELECT id, conversation_id AS conversationId FROM investigations WHERE room_id = ? AND asset = ? AND state = 'checking'
+    `).get(roomId, asset);
+    if (check.conversationId !== conversationId) {
+      return { action: "check_in_other_conversation", basis: "这项设施已在另一对话中排查，请回原对话继续。" };
+    }
+    return { action: "checking", checkId: check.id, step };
+  });
 }
 
-export function finishSelfCheck(db, { roomId, checkId, resolved }) {
+export function finishSelfCheck(db, { roomId, checkId, resolved, conversationId = 0 }) {
   if (!Number.isInteger(checkId) || typeof resolved !== "boolean") return { action: "invalid_input" };
   const state = resolved ? "resolved" : "repair";
   const result = db.prepare(`
-    UPDATE investigations SET state = ? WHERE id = ? AND room_id = ? AND state = 'checking'
-  `).run(state, checkId, roomId);
+    UPDATE investigations SET state = ? WHERE id = ? AND room_id = ? AND conversation_id = ? AND state = 'checking'
+  `).run(state, checkId, roomId, conversationId);
   return result.changes ? { action: state, checkId, basis: resolved ? "已记录自助恢复。"
     : "已记录排查未解决。按当前故障影响预判报修。" } : { action: "no_active_check" };
 }
@@ -112,7 +122,7 @@ function determineFee(equipment, cause) {
     misuse: "演示手册规定自行改装、异物堵塞或外力损坏由租客承担，须确认费用责任，金额由现场核价。",
     shared: "演示手册规定公共设施由物业维护，待核实实际影响范围。",
     warranty: "台账保修截止 " + equipment?.warrantyUntil + "，如核实为保修范围内的设备自身故障则免费。",
-    unknown: "尚无足够证据判定致损原因，由管家结合现场记录复核。",
+    unknown: "费用暂待现场核实。",
   }[cause];
   return { cause, payer, basis, requiresConfirmation: cause === "misuse" };
 }
@@ -128,13 +138,19 @@ export function inspectOperation(db, input) {
   // 同一设备报修升级时，沿用现场复核和费用确认记录，避免住户省略致损原因就跳过确认。
   const keepFee = previous && (previous.stage !== "provisional" || !input.reportedCause || input.reportedCause === "unknown");
   const finding = judgeEvidence(result.description, { suggestedCause: input.reportedCause, evidenceQuote: input.evidenceQuote });
+  const tenantReview = !keepFee && hasTenantLiability(result.description, finding);
   const fee = keepFee ? {
     cause: previous.cause, payer: previous.payer, basis: "沿用原单费用记录：" + previous.evidence,
     requiresConfirmation: previous.cause === "misuse" && previous.stage !== "confirmed",
-  } : determineFee(equipment, finding.cause);
-  if (result.priority !== "urgent" && !keepFee && finding.confidence !== "高") {
-    result.status = "pending_responsibility"; result.technician = null;
-    result.basis = "权责须先核验，确认后再匹配维修人员。";
+  } : determineFee(equipment, finding.confidence === "高" && finding.cause !== "misuse" ? finding.cause : "unknown");
+  if (result.priority !== "urgent" && !keepFee) {
+    if (tenantReview) {
+      result.status = "pending_responsibility"; result.technician = null;
+      result.basis = "有明确证据指向租客担责，提交后转管家协商。";
+    } else if (judgeFault(result.description).confidence !== "高") {
+      result.status = "pending_verification"; result.technician = null;
+      result.basis = "请提供具体故障现象，以便确认后匹配维修人员。";
+    }
   }
   const evidence = { equipment, manualTitle: manual[result.asset].title, description: result.description, feeBasis: fee.basis };
   Object.assign(result, { evidence, fee });
@@ -239,32 +255,38 @@ function commitAssessment(db, a, confirmed = false) {
 function evaluateStep(db, a, text, source, options = {}) {
   const answeredRound = a.round;
   const equipment = lookupEquipment(db, a.roomId, a.asset);
-  let finding = options.ruling || judgeEvidence(text, options);
-  const differentConfirmedCauses = a.confidence === "高" && finding.confidence === "高" &&
-    a.cause !== determineFee(equipment, finding.cause).cause;
-  const correction = /说错了|更正|纠正|误认|记错了|弄错了/.test(text) && finding.confidence === "高";
-  if (correction) a.conflict = false;
-  if (finding.conflict || (source === "resident" && !correction && (differentConfirmedCauses || a.conflict))) {
-    a.conflict = true;
-    finding = { cause: "unknown", confidence: "低", reason: "不同来源的原因证据相互冲突，需要核对后由管家裁定。" };
+  const finding = options.ruling || judgeEvidence(text, options);
+  if (!options.ruling) {
+    if (hasTenantLiability(text, finding)) a.tenantEvidence = text.trim().slice(0, 160);
+    else if (finding.confidence === "高" || /我说错了|不对|更正|我看错了/.test(text)) delete a.tenantEvidence;
   }
-  const withdrawn = /不对|说错|记错|纠正|更正|不同原因|(?:并非|(?<!是)不是|没(?:有)?)(?:我|自己|自行)?(?:冲|改装|撞|摔|弄坏|老化|自然损耗|公共管道)/.test(text);
-  if (!options.ruling && !a.conflict && !withdrawn && finding.cause === "unknown" && a.confidence === "中") {
-    finding.cause = a.cause;
-    finding.confidence = "中";
-    finding.reason = "沿用上一轮的初步线索，本轮未补充可确认责任的新证据。";
+  const fault = judgeFault(options.faultEvidence ? options.faultEvidence + "。" + text : text);
+  if (fault.cleared || (a.confidence !== "高" && (fault.confidence !== "低" || !a.faultBasis))) {
+    a.confidence = fault.confidence;
+    a.faultBasis = source === "manager" ? fault.basis.replace("住户提供了", "管家提供了") : fault.basis;
   }
-  const fee = determineFee(equipment, finding.cause);
-  if (fee.cause === "unknown") finding.confidence = "低";
-  const quote = text.trim().slice(0, 100);
-  Object.assign(a, { cause: fee.cause, payer: fee.payer, confidence: finding.confidence,
-    basis: (quote && source !== "manager" ? "根据住户所述「" + quote + "」，" : "") +
-      finding.reason + " " + (fee.cause === "unknown" ? fee.basis : "归属依据：" + fee.basis), question: "" });
-  if (finding.confidence === "高") a.stage = fee.requiresConfirmation && !options.existingConsent ? "fee_confirmation" : "dispatched";
-  else if (a.round >= a.maxRounds) a.stage = "manager_review";
-  else {
+  if (fault.cleared) delete a.tenantEvidence;
+  if (source === "resident" && fault.confidence === "高" && text.length <= 294) {
+    a.description = a.description.length + text.length + 1 <= 300 ? a.description + "；" + text : text;
+    if (/完全不能|完全无法|无法正常|不能正常|完全没法|已经不能用|打不开|锁不上|整户停水/.test(text)) a.impact = "unusable";
+  }
+  const knownCause = finding.confidence === "高" && (finding.cause !== "misuse" || options.ruling);
+  const fee = determineFee(equipment, knownCause ? finding.cause : "unknown");
+  Object.assign(a, { cause: fee.cause, payer: fee.payer, causeConfidence: finding.confidence, question: "" });
+  if (fault.cleared) {
+    a.stage = "cancelled";
+    a.basis = fault.basis;
+  } else if (!options.ruling && a.tenantEvidence && a.confidence === "高") {
+    a.stage = "manager_review";
+    a.basis = a.faultBasis + " 住户提供的材料表明本次损坏可能由租客承担：「" + a.tenantEvidence +
+      "」。已提交管家核实和协商费用。";
+  } else if (a.confidence === "高") {
+    a.stage = fee.requiresConfirmation && !options.existingConsent ? "fee_confirmation" : "dispatched";
+    a.basis = a.faultBasis + " " + (options.ruling ? finding.reason + " " : "") + fee.basis;
+  } else {
     a.stage = "questioning";
     a.round++;
+    a.basis = a.faultBasis;
     a.question = caseQuestion(a, options.nextQuestion);
   }
   addAssessmentEntry(a, answeredRound, source, text);
@@ -272,22 +294,26 @@ function evaluateStep(db, a, text, source, options = {}) {
   return a.stage === "dispatched" ? commitAssessment(db, a) : { ...caseReply(db, a), ...collectWaterIncident(db, a) };
 }
 
-export function submitOperation(db, input, { modelReviewed = false, sourceEvidence } = {}) {
+export function submitOperation(db, input, { modelReviewed = false, sourceEvidence, faultEvidence } = {}) {
   return repairTransaction(db, () => {
     const preview = inspectOperation(db, input);
     if (preview.action !== "create" && preview.action !== "escalate") return { ...preview, written: false };
     const a = activeCase(db, preview.roomId, input.asset);
+    const conversationId = input.conversationId ?? 0;
     if (preview.priority === "urgent") {
       const result = writeOrder(db, input, preview);
       if (a) {
         a.stage = "superseded"; a.orderId = result.workOrder.id; a.question = "";
         a.basis = "即时危险转入紧急人工确认。";
-        addAssessmentEntry(a, a.round, "resident", input.description);
+        if (a.conversationId === conversationId) addAssessmentEntry(a, a.round, "resident", input.description);
         saveCase(db, a);
       }
       return result;
     }
     if (a) {
+      if (a.conversationId !== conversationId) {
+        return { action: "case_in_other_conversation", written: false, basis: "这项设施已在另一对话中核验，请回原对话继续。" };
+      }
       if (a.stage === "fee_confirmation" && input.feeConfirmed === true && a.description === preview.description) {
         return consentAndCommit(db, a);
       }
@@ -300,20 +326,21 @@ export function submitOperation(db, input, { modelReviewed = false, sourceEviden
     return evaluateStep(db, newCase({ ...input, roomId: preview.roomId, description: preview.description }),
       residentEvidence, "initial", {
         suggestedCause: input.reportedCause, evidenceQuote: input.evidenceQuote, evidenceKind: input.evidenceKind,
-        modelReviewed, nextQuestion: input.nextQuestion,
+        modelReviewed, faultEvidence, nextQuestion: input.nextQuestion,
         ruling: approved ? { cause: existing.cause, confidence: "高", reason: "沿用原单已核验依据：" + existing.evidence } : null,
         existingConsent: approved && existing.stage === "confirmed",
       });
   });
 }
 
-export function answerResponsibility(db, { roomId, caseId, round, answer, suggestedCause, evidenceQuote, evidenceKind, nextQuestion }, { modelReviewed = false } = {}) {
+export function answerResponsibility(db, { roomId, conversationId = 0, caseId, round, answer, suggestedCause, evidenceQuote, evidenceKind, nextQuestion }, { modelReviewed = false } = {}) {
   if (typeof answer !== "string" || !answer.trim() || answer.length > 1500 || !Number.isInteger(round)) {
     return { action: "invalid_input", basis: "请填写本轮的实际回答。" };
   }
   return repairTransaction(db, () => {
     const a = getCase(db, roomId, caseId);
-    if (!a || !["questioning","fee_confirmation"].includes(a.stage) || round !== a.round) return caseReply(db, a);
+    if (a?.conversationId !== conversationId) return caseReply(db, null);
+    if (!a || !["questioning","fee_confirmation","manager_review"].includes(a.stage) || round !== a.round) return caseReply(db, a);
     const last = a.history.at(-1);
     if (last?.source === "resident" && last.round === round && last.evidence === answer.trim()) return caseReply(db, a);
     if (describesDanger(answer)) {
@@ -327,9 +354,9 @@ export function answerResponsibility(db, { roomId, caseId, round, answer, sugges
       saveCase(db, a);
       return { ...result, assessment: a };
     }
-    if (a.stage === "fee_confirmation" && a.history.some(entry => entry.source === "manager")) {
-      a.stage = "manager_review"; a.question = ""; a.confidence = "低";
-      a.basis = "住户对管家裁定补充了材料，请管家核对新旧证据后重新确认。";
+    if ((a.stage === "manager_review" || a.stage === "fee_confirmation") && !judgeFault(answer).cleared) {
+      a.stage = "manager_review"; a.question = "";
+      a.basis = a.faultBasis + " 住户补充了协商材料，请管家核对后确认费用归属。";
       addAssessmentEntry(a, round, "resident", answer.trim()); saveCase(db, a);
       return caseReply(db, a);
     }
@@ -338,8 +365,8 @@ export function answerResponsibility(db, { roomId, caseId, round, answer, sugges
 }
 
 export function resolveResponsibility(db, { roomId, caseId, cause, evidence }) {
-  if (!Object.hasOwn(costRules, cause) || cause === "unknown" || typeof evidence !== "string" ||
-    !evidence.trim() || evidence.length > 500) return { action: "invalid_input", basis: "请给出明确的责任归属及核验依据。" };
+  if (!Object.hasOwn(costRules, cause) || typeof evidence !== "string" ||
+    !evidence.trim() || evidence.length > 500) return { action: "invalid_input", basis: "请选择协商结果并填写核实依据。" };
   return repairTransaction(db, () => {
     const a = getCase(db, roomId, caseId);
     if (!a || a.stage !== "manager_review") return caseReply(db, a);
@@ -356,17 +383,19 @@ function consentAndCommit(db, a) {
   return commitAssessment(db, a, true);
 }
 
-export function confirmResponsibilityFee(db, { roomId, caseId }) {
+export function confirmResponsibilityFee(db, { roomId, conversationId = 0, caseId }) {
   return repairTransaction(db, () => {
     const a = getCase(db, roomId, caseId);
+    if (a?.conversationId !== conversationId) return caseReply(db, null);
     return a?.stage === "fee_confirmation" ? consentAndCommit(db, a) : caseReply(db, a);
   });
 }
 
-export function cancelResponsibility(db, { roomId, caseId }) {
+export function cancelResponsibility(db, { roomId, conversationId = 0, caseId }) {
   return repairTransaction(db, () => {
     const a = getCase(db, roomId, caseId);
-    if (a && ["questioning","fee_confirmation"].includes(a.stage)) {
+    if (a?.conversationId !== conversationId) return caseReply(db, null);
+    if (a && ["questioning","fee_confirmation","manager_review"].includes(a.stage)) {
       a.stage = "cancelled"; a.question = ""; a.basis = "住户取消此次权责核验。"; saveCase(db, a);
     }
     return caseReply(db, a);
@@ -411,9 +440,6 @@ export function manageOrder(db, { id, action, feeConfirmed }) {
     }
     if (workOrder.status !== "pending_dispatch") return { action: "unavailable" };
     const latest = db.prepare("SELECT cause,stage FROM cost_reviews WHERE order_id = ? ORDER BY id DESC LIMIT 1").get(id);
-    if (!latest || latest.cause === "unknown") {
-      return { action: "review_required", written: false, basis: "该工单尚无明确的权责结论，请管家先在费用归属手册复核原因和证据，再重试派单。" };
-    }
     if (latest?.cause === "misuse" && latest.stage !== "confirmed") {
       if (feeConfirmed !== true) return { action: "fee_confirmation_required", written: false, basis: costRules.misuse.evidence + "请先确认租客已同意可能承担费用。" };
       recordFeeConsent(db, id);
@@ -431,6 +457,37 @@ export function manageOrder(db, { id, action, feeConfirmed }) {
   });
 }
 
+const technicianCompletion = "师傅确认维修完成";
+
+export function completeAssignedOrder(db, id, technician) {
+  if (!Number.isSafeInteger(id)) return { action: "not_found" };
+  return repairTransaction(db, () => {
+    const { workOrder } = getWorkOrder(db, id);
+    if (!workOrder || workOrder.technician !== technician) return { action: "not_found" };
+    if (workOrder.status !== "assigned") return { action: "unavailable" };
+    db.prepare("INSERT INTO work_order_closures(order_id) VALUES (?)").run(id);
+    db.prepare("UPDATE work_orders SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").run(id);
+    db.prepare("INSERT INTO repair_operations(order_id,message) VALUES (?,?)").run(id, technicianCompletion);
+    return { action: "completed" };
+  });
+}
+
+export function technicianJobs(db, technician) {
+  return db.prepare(`
+    SELECT w.id, EXISTS(SELECT 1 FROM repair_operations a WHERE a.order_id=w.id AND a.message=?) AS completed
+    FROM work_orders w WHERE w.technician=? AND w.id NOT IN (SELECT order_id FROM incident_orders)
+    ORDER BY w.id DESC
+  `).all(technicianCompletion, technician).map(({ id, completed }) => {
+    const { workOrder: order } = getWorkOrder(db, id);
+    return { id, roomId: order.roomId, asset: assetLabels[order.asset], description: order.description,
+      priority: order.priority, status: completed ? "completed" : order.status, updatedAt: order.updatedAt };
+  });
+}
+
+export function tenantOrder({ id, roomId, asset, description, status, priority, technician, updatedAt, incidentId, completed, costs }) {
+  return { id, roomId, asset, description, status, priority, technician, updatedAt, incidentId, completed, fee: costs?.at(-1)?.payer };
+}
+
 export function acknowledgeIncident(db, id) {
   if (!Number.isInteger(id)) return { action: "invalid_input" };
   return repairTransaction(db, () => {
@@ -440,26 +497,37 @@ export function acknowledgeIncident(db, id) {
   });
 }
 
-export function roomSnapshot(db, roomId, includeMessages = true) {
-  const orders = db.prepare("SELECT id FROM work_orders WHERE room_id = ? ORDER BY id DESC").all(roomId).map(({ id }) => {
-    const { workOrder, history } = getWorkOrder(db, id);
-    const evidenceHistory = db.prepare("SELECT snapshot FROM order_evidence WHERE order_id = ? ORDER BY id").all(id)
-      .map(({ snapshot }) => JSON.parse(snapshot));
-    return {
-      ...workOrder, history, evidenceHistory, evidence: evidenceHistory.at(-1) ?? null,
-      costs: db.prepare(`SELECT cause,payer,stage,evidence,
-        strftime('%Y-%m-%d %H:%M', created_at, '+8 hours') AS time FROM cost_reviews WHERE order_id = ? ORDER BY id`).all(id),
-      actions: db.prepare("SELECT message FROM repair_operations WHERE order_id = ? ORDER BY id").all(id),
-    };
-  });
-  const investigations = db.prepare("SELECT id,asset,state,description FROM investigations WHERE room_id = ? ORDER BY id DESC").all(roomId)
+export function orderSnapshot(db, id, roomId) {
+  const { workOrder, history } = getWorkOrder(db, id);
+  if (!workOrder || (roomId && workOrder.roomId !== roomId)) return null;
+  const evidenceHistory = db.prepare("SELECT snapshot FROM order_evidence WHERE order_id = ? ORDER BY id").all(id)
+    .map(({ snapshot }) => JSON.parse(snapshot));
+  const actions = db.prepare("SELECT message FROM repair_operations WHERE order_id = ? ORDER BY id").all(id);
+  return {
+    ...workOrder, history, evidenceHistory, evidence: evidenceHistory.at(-1) ?? null,
+    costs: db.prepare(`SELECT cause,payer,stage,evidence,
+      strftime('%Y-%m-%d %H:%M', created_at, '+8 hours') AS time FROM cost_reviews WHERE order_id = ? ORDER BY id`).all(id),
+    actions, completed: actions.some(({ message }) => message === technicianCompletion),
+  };
+}
+
+export function roomSnapshot(db, roomId, includeMessages = true, conversationId = 0) {
+  const orders = db.prepare("SELECT id FROM work_orders WHERE room_id = ? ORDER BY id DESC").all(roomId)
+    .map(({ id }) => orderSnapshot(db, id));
+  const investigations = db.prepare("SELECT id,asset,state,description,conversation_id AS conversationId FROM investigations WHERE room_id = ? ORDER BY id DESC").all(roomId)
     .map((check) => ({ ...check, step: selfCheckSteps[check.asset] }));
-  const messages = includeMessages
-    ? db.prepare("SELECT role,content,engine FROM room_messages WHERE room_id = ? ORDER BY id").all(roomId) : [];
+  let messages = [];
+  if (includeMessages) {
+    const images = chatImagesByMessage(db, roomId, conversationId);
+    messages = db.prepare("SELECT id,role,content,engine FROM room_messages WHERE room_id = ? AND conversation_id = ? ORDER BY id")
+      .all(roomId, conversationId).map(({ id, ...message }) => ({
+        id, ...message, ...(images.has(id) ? { images: images.get(id) } : {}),
+      }));
+  }
   return { orders, investigations, messages, responsibilityCases: roomCases(db, roomId) };
 }
 
-export function dashboard(db, roomId) {
+export function dashboard(db, roomId, conversationId = 0, { includeChat = true } = {}) {
   const rooms = db.prepare("SELECT id,building FROM rooms ORDER BY id").all();
   const technicians = db.prepare(`
     SELECT t.name, t.building, t.skill, t.on_duty AS onDuty, t.capacity, (s.name IS NOT NULL) AS standby,
@@ -481,5 +549,9 @@ export function dashboard(db, roomId) {
     JOIN affected j ON j.incident_id = i.id
     GROUP BY i.id ORDER BY i.id DESC
   `).all();
-  return { rooms, technicians, incidents, managerQueue: managerQueue(db), policy: costRules, assets: assetLabels, inventory: roomInventory(db, roomId), manual, room: roomSnapshot(db, roomId) };
+  const inventory = roomInventory(db, roomId);
+  return { rooms, technicians, incidents, managerQueue: managerQueue(db), policy: costRules, assets: assetLabels,
+    inventory, referencePhotos: roomReferencePhotos(roomId, inventory), manual, conversationId,
+    conversations: includeChat ? listConversations(db, roomId) : [],
+    room: roomSnapshot(db, roomId, includeChat, conversationId) };
 }

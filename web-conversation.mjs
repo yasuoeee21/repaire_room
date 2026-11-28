@@ -28,12 +28,14 @@ function toolReply(calls, orderQuery) {
 }
 
 export async function askPi(roomId, database, context) {
+  const conversationId = context.conversationId ?? 0;
+  const images = context.images ?? [];
   let openCases;
   {
     using db = openOperations(database);
-    const confirmation = handlePiConfirmation(db, roomId, context.latest);
+    const confirmation = !images.length && handlePiConfirmation(db, roomId, context.latest, conversationId);
     if (confirmation) return confirmation;
-    openCases = activeAssessments(db, roomId);
+    openCases = activeAssessments(db, roomId, conversationId);
   }
   const orderQuery = requestsOrderStatus(context.latest);
   const refersBack = orderQuery || /上次|之前|刚才|刚刚|前面|接着|同一|那(?:个|张|件|次|怎么办)|前一轮|上[一条轮]/.test(context.latest);
@@ -42,6 +44,7 @@ export async function askPi(roomId, database, context) {
     const child = spawn(process.execPath, [...args, "--mode", "rpc"], {
       cwd: root, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, REPAIR_WEB_ROOM: roomId, REPAIR_DB_PATH: database,
+        REPAIR_WEB_CONVERSATION: String(conversationId),
         REPAIR_WEB_PRIOR_CASE: refersBack ? "1" : "0",
         REPAIR_WEB_MESSAGE_ID: String(context.userMessageId || "") },
     });
@@ -50,6 +53,7 @@ export async function askPi(roomId, database, context) {
     let answer;
     let diagnostics = "";
     let finished = false;
+    let imageNotice = "";
     const timer = setTimeout(() => complete(new Error("Pi 回复超时。")), 75_000);
 
     function complete(error, message) {
@@ -62,7 +66,15 @@ export async function askPi(roomId, database, context) {
       kill.unref();
       child.once("close", () => clearTimeout(kill));
       if (error) reject(error);
-      else resolve(message);
+      else resolve([imageNotice, message].filter(Boolean).join("\n\n"));
+    }
+
+    function sendPrompt(attachments) {
+      const prompt = { roomId, latest: context.latest };
+      if (openCases.length) prompt.responsibilityCases = openCases;
+      if (orderQuery) prompt.orders = context.orders;
+      if (attachments.length) prompt.imageCount = attachments.length;
+      child.stdin.write(JSON.stringify({ id: "web", type: "prompt", message: JSON.stringify(prompt), images: attachments }) + "\n");
     }
 
     child.stderr.setEncoding("utf8");
@@ -74,12 +86,24 @@ export async function askPi(roomId, database, context) {
       let event;
       try { event = JSON.parse(line); }
       catch { diagnostics = (diagnostics + line).slice(-1200); return; }
+      if (event.type === "response" && event.id === "vision") {
+        if (!event.success) return complete(new Error(event.error || "无法检查 Pi 的图片能力。"));
+        if (event.data?.model?.input?.includes("image")) return sendPrompt(images);
+        imageNotice = "图片已保存。当前 Pi 模型不支持识图。";
+        if (!context.latest) return complete(null, "请用文字补充故障现象，或改用支持识图的模型。");
+        return sendPrompt([]);
+      }
       if (event.type === "response" && event.id === "web" && !event.success) complete(new Error(event.error));
       if (event.type === "tool_execution_end") calls.push(event);
       if (event.type === "message_end" && event.message?.role === "assistant") answer = event.message;
       if (event.type !== "agent_settled") return;
       const receipt = toolReply(calls, orderQuery);
       const message = answer?.content?.filter(({ type }) => type === "text").map(({ text }) => text).join("\n");
+      const conflict = calls.findLast(({ result }) =>
+        ["case_in_other_conversation", "check_in_other_conversation"].includes(result?.details?.action));
+      if (conflict && !calls.some(({ result }) => result?.details?.written)) return complete(null, [
+        conflict.result.details.otherRequestReply, describeResult(conflict.result.details),
+      ].filter(Boolean).join("\n\n"));
       const caseCall = calls.findLast(({ result }) => result?.details?.assessment);
       const decision = caseCall?.result.details;
       if (decision?.assessment && decision.workOrder?.status !== "urgent_review") {
@@ -115,10 +139,7 @@ export async function askPi(roomId, database, context) {
       if (receipt) return complete(null, receipt);
       complete(new Error(answer?.errorMessage || "模型没有返回可显示的回复。"));
     });
-    // Explicit lookups get the room's orders. New reports use the repair tools to find relevant matches.
-    const prompt = { roomId, latest: context.latest };
-    if (openCases.length) prompt.responsibilityCases = openCases;
-    if (orderQuery) prompt.orders = context.orders;
-    child.stdin.write(JSON.stringify({ id: "web", type: "prompt", message: JSON.stringify(prompt) }) + "\n");
+    if (images.length) child.stdin.write(JSON.stringify({ id: "vision", type: "get_state" }) + "\n");
+    else sendPrompt([]);
   });
 }

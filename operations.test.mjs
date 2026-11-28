@@ -22,16 +22,20 @@ test("只有低风险排查可以自助，恢复后保留记录且无工单", ()
   assert.equal(snapshot.room.investigations[0].state, "resolved");
 });
 
-test("费用复核据证据改变归属并保留暂定记录", () => {
+test("管家确认后租客同意，再派单并保留费用复核历史", () => {
   using db = openOperations(":memory:");
-  const input = { ...sink, description: "水槽堵塞不能用，我塞进了杂物。", reportedCause: "misuse" };
-  assert.equal(submitOperation(db, input).action, "fee_confirmation_required");
-  assert.equal(submitOperation(db, { ...input, feeConfirmed: "true" }).written, false);
+  const input = { ...sink, description: "我自行改装导致水槽堵塞不能用。", reportedCause: "misuse" };
+  const pending = submitOperation(db, { ...input, feeConfirmed: true });
+  const args = { roomId: sink.roomId, caseId: pending.assessment.id };
+  assert.equal(pending.action, "manager_review");
+  assert.equal(confirmResponsibilityFee(db, args).action, "manager_review");
   assert.equal(dashboard(db, sink.roomId).room.orders.length, 0);
-  const { workOrder } = submitOperation(db, { ...input, feeConfirmed: true });
+  const negotiated = resolveResponsibility(db, { ...args, cause: "misuse", evidence: "检查证实改装直接造成堵塞" });
+  assert.equal(negotiated.action, "fee_confirmation_required");
+  const { workOrder } = confirmResponsibilityFee(db, args);
   assert.equal(reviewCost(db, { id: workOrder.id, cause: "wear", evidence: "" }).action, "invalid_input");
-  const review = reviewCost(db, { id: workOrder.id, cause: "wear", evidence: "检查确认接头自然老化" });
-  assert.deepEqual(review, { action: "reviewed", previous: "租户", payer: "房东", changed: true });
+  assert.deepEqual(reviewCost(db, { id: workOrder.id, cause: "wear", evidence: "检查确认接头自然老化" }),
+    { action: "reviewed", previous: "租户", payer: "房东", changed: true });
   assert.deepEqual(dashboard(db, sink.roomId).room.orders[0].costs.map(({ payer }) => payer), ["租户", "租户", "房东"]);
 });
 
@@ -115,53 +119,51 @@ test("同栋不同房间的停水合并并通报管家，单户重复不会触�
   assert.ok(dashboard(db, water.roomId).incidents[0].readAt);
 });
 
-test("派单前记录逐轮判断，模糊的租客责任经补证反转到房东", () => {
+test("共用排水立管堵塞由维修记录明确时，按物业归属办理", () => {
   using db = openOperations(":memory:");
-  const input = { ...sink, asset: "toilet", description: "马桶不能用。可能是我冲了湿巾，但记不清。" };
-  const initial = submitOperation(db, input);
-  assert.equal(initial.action, "responsibility_question");
-  assert.equal(initial.assessment.confidence, "中");
-  assert.equal(initial.assessment.payer, "租户");
-  assert.equal(dashboard(db, sink.roomId).room.orders.length, 0);
-  const resolved = answerResponsibility(db, { roomId: sink.roomId, caseId: initial.assessment.id, round: 1,
-    answer: "入住验收单写明原装水箱排水阀自然老化，入住前同样故障。" });
-  assert.equal(resolved.workOrder.status, "assigned");
-  assert.equal(resolved.assessment.payer, "房东");
-  assert.deepEqual(resolved.assessment.history.map(({ payer,confidence }) => [payer,confidence]), [["租户","中"],["房东","高"]]);
-  assert.equal(resolved.evidence.responsibilityCaseId, initial.assessment.id);
+  const result = submitOperation(db, { ...sink,
+    description: "水槽现在一直返水。管道维修记录确认共用排水立管堵塞，室内支管未见异物。" });
+  assert.equal(result.assessment.confidence, "高");
+  assert.equal(result.assessment.payer, "物业");
+  assert.equal(result.workOrder.status, "assigned");
 });
 
-test("三轮上限、人工队列、房间隔离、费用同意及重放", () => {
+test("故障已确认但住户只是猜测自己担责时，正常派单、费用待核实", () => {
   using db = openOperations(":memory:");
-  const input = { ...sink, description: "厨房水槽堵塞，完全无法使用" };
-  const initial = submitOperation(db, { ...input, reportedCause: "wear", confidence: "高" });
-  assert.equal(initial.assessment.confidence, "低");
-  const args = { caseId: initial.assessment.id, roomId: input.roomId, answer: "暂时无法确认原因" };
+  const resolved = submitOperation(db, { ...sink, asset: "toilet", description: "马桶不能用。可能是我冲了湿巾，但记不清。" });
+  assert.equal(resolved.workOrder.status, "assigned");
+  assert.equal(resolved.assessment.confidence, "高");
+  assert.equal(resolved.assessment.payer, "待核实");
+  assert.equal(dashboard(db, sink.roomId).managerQueue.length, 0);
+  assert.equal(resolved.evidence.responsibilityCaseId, resolved.assessment.id);
+});
+
+test("故障核验无轮次上限，有明确租客担责证据才转管家", () => {
+  using db = openOperations(":memory:");
+  const initial = submitOperation(db, { ...sink, description: "水槽好像有问题，请报修" });
+  assert.equal(initial.assessment.confidence, "中");
+  const args = { caseId: initial.assessment.id, roomId: sink.roomId, answer: "暂时没看到具体现象" };
   assert.equal(answerResponsibility(db, { ...args, round: 1, roomId: "A-302" }).action, "not_found");
-  assert.equal(resolveResponsibility(db, { ...args, cause: "shared", evidence: "记录" }).action, "responsibility_question");
-  for (let round = 1; round <= 3; round++) {
-    const result = answerResponsibility(db, { ...args, round });
-    assert.equal(result.assessment.round, Math.min(round + 1, 3));
+  for (let round = 1; round <= 5; round++) {
+    assert.equal(answerResponsibility(db, { ...args, round }).assessment.round, round + 1);
     assert.equal(answerResponsibility(db, { ...args, round }).assessment.history.length, round + 1);
   }
-  const queue = dashboard(db, input.roomId);
-  assert.equal(queue.room.orders.length, 0);
-  assert.equal(queue.managerQueue.length, 1);
-  assert.equal(queue.technicians.reduce((sum, t) => sum + t.workload, 0), 0);
-  assert.equal(submitOperation(db, { ...input, feeConfirmed: true, description: "我确认自然老化" }).action, "manager_review");
-  assert.equal(resolveResponsibility(db, { ...args, roomId: "A-303", cause: "misuse", evidence: "照片" }).action, "not_found");
-  assert.equal(resolveResponsibility(db, { ...args, cause: "unknown", evidence: "不详" }).action, "invalid_input");
-  const manager = resolveResponsibility(db, { ...args, cause: "misuse", evidence: "现场取出的部件与住户更换记录一致" });
-  assert.equal(manager.action, "fee_confirmation_required");
-  assert.equal(manager.assessment.history.at(-1).source, "manager");
-  assert.equal(dashboard(db, input.roomId).room.orders.length, 0);
-  assert.equal(answerResponsibility(db, { ...args, round: 3,
-    answer: "我不同意费用，检测报告确认原装部件自然老化。" }).action, "manager_review");
+  assert.equal(dashboard(db, sink.roomId).managerQueue.length, 0);
+  assert.equal(dashboard(db, sink.roomId).room.orders.length, 0);
+  const result = answerResponsibility(db, { ...args, round: 6, answer: "我自行改装时拧断了接头，厨房水槽一直漏水。" });
+  assert.equal(result.action, "manager_review");
+  assert.equal(result.assessment.confidence, "高");
+  assert.equal(result.assessment.payer, "待核实");
   assert.equal(confirmResponsibilityFee(db, args).action, "manager_review");
-  assert.equal(resolveResponsibility(db, { ...args, cause: "misuse", evidence: "已核实新报告属于另一台设备，现场确认异物堵塞。" }).action, "fee_confirmation_required");
-  assert.equal(confirmResponsibilityFee(db, args).workOrder.status, "assigned");
-  assert.equal(confirmResponsibilityFee(db, args).written, false);
-  assert.equal(dashboard(db, input.roomId).room.orders.length, 1);
+  const decision = { ...args, cause: "misuse", evidence: "已确认本次改装造成接头断裂，需要租客承担费用。" };
+  assert.equal(resolveResponsibility(db, decision).action, "fee_confirmation_required");
+  assert.equal(answerResponsibility(db, { ...args, round: 6,
+    answer: "我有新材料，入住房屋检修记录说过接头漏水。" }).action, "manager_review");
+  assert.equal(confirmResponsibilityFee(db, args).action, "manager_review");
+  const cleared = resolveResponsibility(db, { ...decision, cause: "unknown", evidence: "协商核对后无法确认租客担责。" });
+  assert.equal(cleared.workOrder.status, "assigned");
+  assert.equal(cleared.assessment.payer, "待核实");
+  assert.equal(dashboard(db, sink.roomId).managerQueue.length, 0);
 });
 
 test("不把否定核验、原因标签或模型编写的摘要当作责任证据", () => {
@@ -177,23 +179,25 @@ test("不把否定核验、原因标签或模型编写的摘要当作责任证�
   assert.equal(result.action, "responsibility_question");
   const quote = "检测报告认定阀门材料疲劳导致失效";
   const args = { roomId: sink.roomId, caseId: result.assessment.id, round: 1, answer: quote, suggestedCause: "wear", evidenceQuote: quote };
-  assert.equal(answerResponsibility(db, args).action, "responsibility_question");
-  assert.equal(answerResponsibility(db, { ...args, round: 2 }, { modelReviewed: true }).assessment.payer, "房东");
+  const finalized = answerResponsibility(db, args, { modelReviewed: true });
+  assert.equal(finalized.assessment.payer, "房东");
+  assert.equal(finalized.assessment.confidence, "高");
 });
 
-test("文书高置信优先于猜测；两份相反的高置信材料保留争议", () => {
+test("维修记录可以确认为自然损耗，单凭异物无法归责租客", () => {
   using db = openOperations(":memory:");
   const input = { ...sink, asset: "toilet" };
   const documented = submitOperation(db, { ...input, description: "我怀疑是我冲了湿巾，维修单确认原装阀门自然老化。" });
   assert.equal(documented.assessment.payer, "房东");
   assert.equal(documented.assessment.confidence, "高");
-  const second = submitOperation(db, { ...input, roomId: "A-302", description: "马桶堵塞，是我冲了湿巾。" });
-  const args = { roomId: "A-302", caseId: second.assessment.id, round: 0, answer: "检测报告确认原装阀门自然老化" };
-  const conflict = answerResponsibility(db, args);
-  assert.equal(conflict.assessment.confidence, "低");
-  assert.equal(conflict.written, false);
-  assert.equal(answerResponsibility(db, { ...args, round: 1, answer: "住户补充：维修单确认阀门老化" }).written, false);
-  assert.equal(dashboard(db, "A-302").room.orders.length, 0);
+  const second = submitOperation(db, { ...input, roomId: "A-302", description: "马桶堵住了，报告确认是异物堵塞，异物来源不明。" });
+  assert.equal(second.assessment.payer, "待核实");
+  assert.equal(second.workOrder.status, "assigned");
+  assert.equal(dashboard(db, "A-302").managerQueue.length, 0);
+  const attributed = submitOperation(db, { ...input, roomId: "A-303", description:
+    "马桶确实堵住了。检查报告确认本次租户自行改装导致接头破裂。" });
+  assert.equal(attributed.action, "manager_review");
+  assert.equal(attributed.assessment.payer, "待核实");
 });
 
 test("模型对所有权、保修或使用状态的解释不能替代致损证据", () => {
@@ -217,29 +221,28 @@ test("模型对所有权、保修或使用状态的解释不能替代致损证�
 
 test("本人承认操作直接损坏与目睹其他人造成损坏分别核验", () => {
   for (const [text,expected] of [
-    ["门锁完全不能用了，我搬家具时不小心撞坏了锁，请报修。", "fee_confirmation_required"],
-    ["门锁完全不能用了，我搬家具时看见别人撞坏了锁，请报修。", "responsibility_question"],
-    ["我发现锁被撞坏了。", "responsibility_question"],
+    ["门锁完全不能用了，我搬家具时不小心撞坏了锁，请报修。", "manager_review"],
+    ["门锁完全不能用了，我搬家具时看见别人撞坏了锁，请报修。", "created"],
+    ["我发现锁被撞坏了。", "created"],
   ]) {
     using db = openOperations(":memory:");
     const result = submitOperation(db, { ...sink, asset: "door_lock", description: text,
       reportedCause: "misuse", evidenceQuote: text, evidenceKind: "firsthand_event" }, { modelReviewed: true, sourceEvidence: text });
     assert.equal(result.action, expected, text);
-    assert.equal(result.written, false);
+    assert.equal(result.written, expected === "created");
   }
 });
 
-test("未获新线索时沿用先前的暂定判断，住户撤回原事实后重新待定", () => {
+test("只补充未知原因或撤回猜测，不会提升或误标故障置信度", () => {
   using db = openOperations(":memory:");
-  const start = submitOperation(db, { ...sink, asset: "toilet", description: "可能是我冲了湿巾，但记不清。" });
-  const args = { caseId: start.assessment.id, roomId: sink.roomId, suggestedCause: "wear", evidenceKind: "hypothesis" };
-  const reply = answerResponsibility(db, { ...args, round: 1, answer: "其实我也不清楚", evidenceQuote: "我也不清楚" }, { modelReviewed: true });
-  assert.equal(reply.assessment.payer, "租户");
+  const start = submitOperation(db, { ...sink, asset: "toilet", description: "马桶好像堵了，可能是我冲了湿巾。" });
+  const args = { caseId: start.assessment.id, roomId: sink.roomId };
+  const reply = answerResponsibility(db, { ...args, round: 1, answer: "其实我也不清楚" });
+  assert.equal(reply.assessment.payer, "待核实");
   assert.equal(reply.assessment.confidence, "中");
-  assert.match(reply.assessment.basis, /沿用上一轮/);
-  const withdrawn = answerResponsibility(db, { ...args, round: 2, answer: "不是我冲的，刚刚记错了。" });
-  assert.equal(withdrawn.assessment.cause, "unknown");
+  const withdrawn = answerResponsibility(db, { ...args, round: 2, answer: "我看错了，刚才已经恢复正常。" });
   assert.equal(withdrawn.assessment.confidence, "低");
+  assert.equal(withdrawn.written, false);
 });
 
 test("将相邻分句中的来源与明确结论相连，缺少具体结论仍需追问", () => {
@@ -254,7 +257,7 @@ test("将相邻分句中的来源与明确结论相连，缺少具体结论仍�
 
 test("两户权责待核的停水即刻通报管家，不预派个人，案件确认后关联原事件", () => {
   using db = openOperations(":memory:");
-  const water = { ...sink, asset: "water_supply", description: "整户停水，请报修。" };
+  const water = { ...sink, asset: "water_supply", description: "怀疑整户停水，还没有确认，请报修。" };
   const first = submitOperation(db, water);
   assert.equal(first.action, "responsibility_question");
   submitOperation(db, water);

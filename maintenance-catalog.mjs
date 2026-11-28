@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+
 // 模拟公寓交付台账。每行依次为设施类型、显示名称、设备型号、保修截止日。
 const fixtures = [
   ["ac", "空调", "云栖 KFR-35GW", "2029-06-30"],
@@ -84,4 +87,50 @@ export function roomInventory(db, roomId) {
 
 export function lookupEquipment(db, roomId, asset) {
   return db.prepare(`SELECT ${equipmentFields} FROM room_equipment WHERE room_id = ? AND asset = ?`).get(roomId, asset) ?? null;
+}
+
+const referenceCredits = {
+  ac: ["Wall-mount_AC.jpg", "Douglas Paul Perkins", "CC BY-SA 4.0", "licenses/by-sa/4.0"],
+  bathroom_sink: ["Bathroom_sink_drain.jpg", "Stilfehler", "CC BY-SA 3.0", "licenses/by-sa/3.0"],
+  door_lock: ["Door_handle.jpg", "marya", "CC BY 2.0", "licenses/by/2.0"],
+  kitchen_sink: ["Under_Sink_-_PVC_Piping.jpg", "Tony Webster", "CC BY 2.0", "licenses/by/2.0"],
+  light: ["Ceiling_lamp_light.JPG", "Mmm Daffodils", "CC0 1.0", "publicdomain/zero/1.0"],
+  other: ["Folding_table.jpg", "TurnedOut", "CC BY-SA 4.0", "licenses/by-sa/4.0"],
+  socket: ["Chinasocket.jpg", "Archenbridge Universities", "CC BY-SA 3.0", "licenses/by-sa/3.0"],
+  toilet: ["Resident_Flush_valve_KOHLER_-_20260808.jpg", "Ranch9613", "CC0 1.0", "publicdomain/zero/1.0"],
+  water_supply: ["Water_Pipe_Shutoff_Valve_(54273678839).jpg", "Tony Webster", "CC BY 2.0", "licenses/by/2.0"],
+};
+
+function referenceFile(asset) {
+  return Object.hasOwn(referenceCredits, asset)
+    ? new URL(`./examples/evidence/comparisons/${asset.replaceAll("_", "-")}-before.jpg`, import.meta.url)
+    : null;
+}
+
+export function roomReferencePhotos(roomId, equipment) {
+  return [...equipment.map(({ asset }) => asset), "other"].filter(asset => {
+    const file = referenceFile(asset);
+    return file && existsSync(file);
+  }).map(asset => {
+    const [title, author, license, licensePath] = referenceCredits[asset];
+    return {
+      asset, url: `/api/equipment-photos/${asset}?room=${encodeURIComponent(roomId)}`,
+      author, license, sourceUrl: "https://commons.wikimedia.org/wiki/File:" + encodeURIComponent(title),
+      licenseUrl: "https://creativecommons.org/" + licensePath + "/",
+    };
+  });
+}
+
+export async function readEquipmentReference(db, roomId, asset) {
+  const file = referenceFile(asset);
+  if (!file) return null;
+  const available = asset === "other"
+    ? db.prepare("SELECT 1 FROM rooms WHERE id=?").get(roomId)
+    : lookupEquipment(db, roomId, asset);
+  if (!available) return null;
+  const bytes = await readFile(file).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  return bytes ? { name: file.pathname.split("/").at(-1), mimeType: "image/jpeg", bytes } : null;
 }

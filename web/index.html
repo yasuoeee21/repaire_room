@@ -9,21 +9,29 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
+  <main id="login" class="login-screen" aria-live="polite"><p class="empty">正在打开工作台…</p></main>
+  <div id="workspace" hidden>
   <a class="skip" href="#main">跳至工作区</a>
   <aside class="rail">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
       <div><strong>栖居公寓</strong><small>QIJU RESIDENCE</small></div>
     </div>
+    <section id="sessions" class="session-sidebar" aria-label="报修会话"></section>
     <nav id="navigation" aria-label="工作台导航"></nav>
     <div class="rail-foot"><span class="foot-symbol" aria-hidden="true">π</span><div>Pi 智能体工作台<small>本地模拟运营环境</small></div></div>
   </aside>
   <div class="shell">
     <header class="top">
       <div class="crumb"><span>公寓运营</span><b aria-hidden="true">/</b><strong id="view-name">报修工作台</strong></div>
-      <label class="room-picker"><span id="room-icon" aria-hidden="true"></span><span>当前房间</span><select id="rooms" aria-label="切换房间" disabled><option>正在加载</option></select></label>
+      <div class="top-actions">
+        <label class="room-picker" id="room-picker" hidden><span id="room-icon" aria-hidden="true"></span><span>当前房间</span><select id="rooms" aria-label="切换房间" disabled><option>正在加载</option></select></label>
+        <span id="active-identity" class="active-identity"></span>
+        <button type="button" class="secondary switch-identity" data-logout>切换身份</button>
+      </div>
     </header>
     <main id="main" tabindex="-1"><p class="empty">正在读取报修数据…</p></main>
+  </div>
   </div>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
